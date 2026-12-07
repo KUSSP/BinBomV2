@@ -10,10 +10,14 @@ def generate_clang_command(file_path, root_path):
     else:
         lang = "c"
 
+    # -DNDEBUG: preprocess as a release build. assert() then expands to
+    # ((void)0) instead of a call carrying __FILE__ (the clone's absolute path)
+    # and __LINE__, which made the same code hash differently per location.
     return [
         "clang",
         "-E",
         "-P",
+        "-DNDEBUG",
         "-x", lang,
         "-Ilib",
         "-Isrc",

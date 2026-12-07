@@ -12,10 +12,13 @@ import re
 import tlsh
 import json
 import glob
+import fnmatch
+import tempfile
 import concurrent.futures
 from pathlib import Path
 from urllib.parse import urlparse
 import preprocess_clang as preClang
+from tag_version import release_version
 
 """GLOBALS"""
 currentPath = os.getcwd() + "/osscollector"
@@ -27,6 +30,7 @@ resultPath = currentPath + "/repo_functions/"
 metaPath = currentPath + "/repo_meta/"  # Path for SBOM metadata (license, purl)
 funcMetaPath = currentPath + "/repo_funcMeta/"
 repoSidecarPath = currentPath + "/repo_repoMeta/"
+stringMacroPath = currentPath + "/repo_stringMacros/"  # string macros per release
 ctagsPath = shutil.which("ctags") or "/bin/ctags"  # Prefer PATH discovery; fallback for legacy setups
 
 LICENSE_PATTERNS = ["LICENSE", "LICENSE.txt", "LICENSE.md", "LICENCE", "COPYING", "COPYING.*"]
@@ -86,7 +90,7 @@ BLACKLIST_TOKENS = {
     "extra",
 }
 
-shouldMake = [clonePath, tagDatePath, resultPath, metaPath, funcMetaPath, repoSidecarPath]
+shouldMake = [clonePath, tagDatePath, resultPath, metaPath, funcMetaPath, repoSidecarPath, stringMacroPath]
 for eachRepo in shouldMake:
     if not os.path.isdir(eachRepo):
         os.mkdir(eachRepo)
@@ -325,6 +329,23 @@ def write_function_meta_sidecar(repo_name, version_name, func_meta):
         json.dump(serializable, f, indent=2, ensure_ascii=False)
 
 
+def license_id_at(repo, ref):
+    try:
+        names = repo.git.ls_tree("--name-only", ref).splitlines()
+    except git.exc.GitCommandError:
+        return ""
+    with tempfile.TemporaryDirectory() as tmp:
+        for name in names:
+            if any(fnmatch.fnmatchcase(name, pattern) for pattern in LICENSE_PATTERNS):
+                try:
+                    content = repo.git.show(f"{ref}:{name}")
+                except git.exc.GitCommandError:
+                    continue
+                with open(os.path.join(tmp, name), "w", encoding="utf-8") as f:
+                    f.write(content)
+        return detect_license_id(tmp)
+
+
 def detect_license_id(repo_dir):
     for pattern in LICENSE_PATTERNS:
         matches = glob.glob(os.path.join(repo_dir, pattern))
@@ -425,12 +446,7 @@ def detect_license_id(repo_dir):
 
 def collect_and_save_metadata(repo_dir, repo_name, version, component_type):
     name = repo_name.split("@@")[-1] if "@@" in repo_name else repo_name
-    clean_version = version
-    if version and version != "default":
-        if version.lower().startswith("v."):
-            clean_version = version[2:]
-        elif version.lower().startswith("v"):
-            clean_version = version[1:]
+    clean_version = release_version(version, repo_name)
 
     purl = f"pkg:generic/{name}@{clean_version}" if clean_version and clean_version != "default" else f"pkg:generic/{name}"
 
@@ -483,10 +499,15 @@ def extract_functions(filePath):
         functions = {}
         for i in allFuncs:
             elemList = re.sub(r'[\t\s ]{2,}', '', i).split('\t')
-            if i and len(elemList) >= 8 and func.fullmatch(elemList[3]):
+            if i and len(elemList) >= 4 and func.fullmatch(elemList[3]):
+                # Optional fields (typeref, signature, scope) come and go, so read
+                # the extension fields by key, not by position.
+                fields = dict(elem.split(':', 1) for elem in elemList[4:] if ':' in elem)
+                if 'line' not in fields or 'end' not in fields:
+                    continue
                 funcName = elemList[0]
-                funcStartLine = int(number.search(elemList[4]).group(0))
-                funcEndLine = int(number.search(elemList[7]).group(0))
+                funcStartLine = int(number.search(fields['line']).group(0))
+                funcEndLine = int(number.search(fields['end']).group(0))
                 funcFullBody = ''.join(lines[funcStartLine - 1: funcEndLine])
                 funcBody = ''.join(lines[funcStartLine - 1: funcEndLine])
 
@@ -790,6 +811,70 @@ def write_tag_dates(repo, repo_name, target_tags=None):
             branch_date = repo.git.log('origin/main', n=1, format="%ai")
             tag_date_file.write(f"{branch_date} (tag: main)\n")
 
+STRING_DEFINE_PATTERN = re.compile(r'^\s*#\s*define\s+([A-Za-z_]\w*)\s+"((?:[^"\\]|\\.)*)"\s*(?:/[/*].*)?$')
+STRING_MACRO_FILES = ["*.h", "*.hh", "*.hpp", "*.hxx", "*.c", "*.cc", "*.cpp", "*.cxx"]
+
+
+def string_defines(repo, ref):
+    prefix = f"{ref}:"
+    try:
+        output = repo.git.grep(
+            "-I", "-E",
+            r'^[[:space:]]*#[[:space:]]*define[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]+"',
+            ref, "--", *STRING_MACRO_FILES,
+        )
+    except git.exc.GitCommandError:
+        return []
+    defines = set()
+    for line in output.splitlines():
+        if not line.startswith(prefix):
+            continue
+        path, sep, content = line[len(prefix):].partition(":")
+        match = STRING_DEFINE_PATTERN.match(content) if sep else None
+        if match:
+            defines.add((match.group(1), match.group(2), "/" + path))
+    return [list(item) for item in sorted(defines)]
+
+
+def repository_tags(repo):
+    output = repo.git.for_each_ref("refs/tags", format="%(refname:short)\t%(*objectname)\t%(objectname)")
+    tags = []
+    for line in output.splitlines():
+        tag, peeled, target = (line.split("\t") + ["", ""])[:3]
+        if tag:
+            tags.append((tag, peeled or target))
+    return tags
+
+
+def write_string_macros(repo, repo_name, collected_tags):
+    # Keep a version string's defines from every tag, so one kept by a later release does not single out a tag.
+    tags = repository_tags(repo)
+    defines_by_commit = {}
+    for _tag, commit in tags:
+        if commit not in defines_by_commit:
+            defines_by_commit[commit] = string_defines(repo, commit)
+    version_values = set()
+    for tag, commit in tags:
+        version = release_version(tag, repo_name)
+        version_values.update(value for _name, value, _path in defines_by_commit[commit] if version in value)
+    licenses_by_commit = {}
+    releases = {}
+    for tag, commit in tags:
+        defines = [define for define in defines_by_commit[commit] if define[1] in version_values]
+        if not defines:
+            continue
+        if commit not in licenses_by_commit:
+            licenses_by_commit[commit] = license_id_at(repo, commit)
+        releases[tag] = {
+            "version": release_version(tag, repo_name),
+            "license": licenses_by_commit[commit],
+            "defines": defines,
+        }
+    document = {"repo_name": repo_name, "collected": list(collected_tags), "releases": releases}
+    with open(os.path.join(stringMacroPath, f"{repo_name}.json"), "w", encoding="utf-8") as f:
+        json.dump(document, f, indent=2, ensure_ascii=False)
+
+
 def _clone_repo(url: str, dest: str):
     """Clone with credential prompts disabled. Raises on auth failure or 404."""
     env = os.environ.copy()
@@ -863,6 +948,7 @@ def process_repo(eachUrl, component_type, requested_tags=None):
                         write_function_meta_sidecar(repoName, target_tag, funcMeta)
                 except Exception as e:
                     print(f"Error checking out tag {target_tag} for {repoName}: {e}")
+            write_string_macros(repo, repoName, target_tags)
         elif repoName in repo_tag_mapping:
             target_tags = repo_tag_mapping[repoName]
             write_tag_dates(repo, repoName, target_tags)
@@ -886,6 +972,7 @@ def process_repo(eachUrl, component_type, requested_tags=None):
                         write_function_meta_sidecar(repoName, target_tag, funcMeta)
                 except Exception as e:
                     print(f"Error checking out tag {target_tag} for {repoName}: {e}")
+            write_string_macros(repo, repoName, target_tags)
 
         elif len(tags) > 0:
             filtered_tags = select_latest_valid_tag(repo, tags)
@@ -914,8 +1001,10 @@ def process_repo(eachUrl, component_type, requested_tags=None):
                             write_function_meta_sidecar(repoName, target_tag, funcMeta)
                     except Exception as e:
                         print(f"Error checking out tag {target_tag} for {repoName}: {e}")
+                write_string_macros(repo, repoName, filtered_tags)
             else:
                 print(f"No valid version tags found for {repoName}, using HEAD commit")
+                write_string_macros(repo, repoName, [])
                 head_sha = repo.head.commit.hexsha
                 head_date = repo.git.log('HEAD', n=1, format="%ai")
                 version = f"git+{head_sha}"

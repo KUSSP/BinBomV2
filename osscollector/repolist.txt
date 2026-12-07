@@ -1,5 +1,5 @@
 https://gitlab.com/bzip2/bzip2.git, library, ["bzip2-1.0.8"]
-https://github.com/madler/zlib.git, library, ["v1.3.2"]
+https://github.com/madler/zlib.git, library, ["v1.3.2", "v1.3.1", "v1.3", "v1.2.13", "v1.2.12", "v1.2.11", "v1.2.10", "v1.2.9", "v1.2.8", "v1.2.7", "v1.2.6", "v1.2.5", "v1.2.4", "v1.2.3", "v1.2.2", "v1.2.1", "v1.2.0", "v1.1.4", "v1.1.3", "v1.1.2", "v1.1.1", "v1.1.0", "v1.0.9", "v1.0.8", "v1.0.7", "v1.0.5", "v1.0.4", "v1.0.2", "v1.0.1", "v0.99", "v0.95", "v0.94", "v0.93", "v0.92", "v0.91", "v0.79", "v0.71", "v0.9", "v0.8"]
 https://github.com/facebook/zstd.git, library, ["v1.5.7"]
 https://github.com/redis/redis, application
 https://github.com/redis/hiredis, library

@@ -22,6 +22,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__))))
 
 from utils.function_preprocessing import CBMaker
+from vendoring_map import build_vendoring_map, origin_for_file
 
 
 currentPath = os.getcwd()
@@ -67,6 +68,7 @@ VENDORED_DIR_NAMES = {
 	"contrib",
 	"dependencies",
 	"extern",
+	"buildtrees",
 }
 
 # Code a repository ships next to its library but does not build into it:
@@ -583,17 +585,22 @@ def choose_origin_for_file(
 	file_tlshes,
 	any_occurrence,
 	tlshes_by_component,
-	earliest_birth_by_component,
+	pick_origin,
 	known_components,
+	vendored_dir=None,
 ):
 	"""Decide one origin for all functions in (repo_name, file_path).
 
 	Tier 1: git submodule of a known component.
-	Tier 2: path under a vendor directory; origin is the earliest TLSH holder.
-	Tier 3: every TLSH of the file is held by another component; origin is the
-	        earliest common holder.
+	Tier 1.5: the file is in a directory that the vendoring map found to be a
+	        copy of another component (vendored_dir: (dir, entry) from
+	        vendoring_map.origin_for_file).
+	Tier 2: path under a vendor directory; origin is picked among the TLSH holders.
+	Tier 3: every TLSH of the file is held by another component; origin is
+	        picked among the common holders. Not for top-level files.
 	Tier 4: own code.
-	A holder is a component that has the TLSH as its own code. Files vendored
+	A holder is a component that has the TLSH as its own code. pick_origin(holders,
+	tlshes) chooses among holders (see _pick_origin_holder). Files vendored
 	from an unknown component and non-library files are dropped.
 	"""
 	# Tier 1: declared git submodule
@@ -614,6 +621,20 @@ def choose_origin_for_file(
 			}
 		submodule_to_unknown = True
 
+	# Tier 1.5: directory that is a copy of another component
+	if vendored_dir:
+		directory, entry = vendored_dir
+		return {
+			"origin_component": entry["origin"],
+			"role": "vendored",
+			"origin_decision": "vendored_directory",
+			"evidence": sorted({
+				f"vendored_dir:{directory}",
+				f"whole_copied_files:{len(entry['whole_files'])}",
+				f"observed_path:{file_path}",
+			}),
+		}
+
 	# Tier 2: canonical vendor directory
 	if is_vendored_path(file_path):
 		holders = set()
@@ -621,7 +642,7 @@ def choose_origin_for_file(
 			holders.update(tlshes_by_component.get(tlsh, set()))
 		holders.discard(repo_name)
 		if holders:
-			origin = _pick_earliest_holder(holders, file_tlshes, earliest_birth_by_component)
+			origin = pick_origin(holders, file_tlshes)
 			return {
 				"origin_component": origin,
 				"role": "vendored",
@@ -638,8 +659,9 @@ def choose_origin_for_file(
 			"evidence": [f"vendor_dir_path:{file_path}"],
 		}
 
-	# Tier 3: every TLSH in this file appears in another component
-	if file_tlshes:
+	# Tier 3: every TLSH in this file appears in another component.
+	# A repository's top-level files are its own code, as in the vendoring map.
+	if file_tlshes and path_dirname(file_path).strip("/"):
 		full_holders = None
 		for tlsh in file_tlshes:
 			holders_of_t = tlshes_by_component.get(tlsh, set()) - {repo_name}
@@ -650,7 +672,7 @@ def choose_origin_for_file(
 			if not full_holders:
 				break
 		if full_holders:
-			origin = _pick_earliest_holder(full_holders, file_tlshes, earliest_birth_by_component)
+			origin = pick_origin(full_holders, file_tlshes)
 			return {
 				"origin_component": origin,
 				"role": "vendored",
@@ -686,20 +708,21 @@ def choose_origin_for_file(
 	}
 
 
-def _pick_earliest_holder(holders, file_tlshes, earliest_birth_by_component):
-	"""Choose the holder with the earliest birth date averaged over the file's
-	TLSHes. Falls back to lexicographic order when birth dates are missing."""
+def _pick_origin_holder(holders, file_tlshes, earliest_birth_by_component, top_level_by_component):
+	# Holder with the file at its top level first, then earliest git date, then name.
 	scored = []
 	for holder in holders:
+		top_level = top_level_by_component.get(holder, set())
 		dates = []
 		bd_map = earliest_birth_by_component.get(holder, {})
 		for tlsh in file_tlshes:
 			d = bd_map.get(tlsh)
 			if d:
 				dates.append(d)
-		scored.append((min(dates) if dates else "9999-99-99", holder))
+		holds_top_level = any(tlsh in top_level for tlsh in file_tlshes)
+		scored.append((not holds_top_level, min(dates) if dates else "9999-99-99", holder))
 	scored.sort()
-	return scored[0][1]
+	return scored[0][2]
 
 
 def source_file_for_hash(repo_name, func_hash):
@@ -1142,30 +1165,62 @@ def write_source_provenance_db():
 		return
 
 	tlshes_by_component: dict = defaultdict(set)
-	tlshes_to_components: dict = defaultdict(set)
-	own_tlshes_to_components: dict = defaultdict(set)
 	earliest_birth_by_component: dict = defaultdict(dict)
 	for occurrence in occurrences:
 		repo = occurrence["repo"]
 		tlsh = occurrence["tlsh"]
 		tlshes_by_component[repo].add(tlsh)
-		tlshes_to_components[tlsh].add(repo)
-		if (not occurrence.get("submodule_component") and not is_vendored_path(occurrence["path"])
-				and not is_non_library_path(occurrence["path"])):
-			own_tlshes_to_components[tlsh].add(repo)
 		bd = occurrence.get("path_birth_date")
 		if bd:
 			prev = earliest_birth_by_component[repo].get(tlsh)
 			if prev is None or bd < prev:
 				earliest_birth_by_component[repo][tlsh] = bd
+	known_components = set(tlshes_by_component.keys())
 
+	def is_own_path(occurrence):
+		return not occurrence.get("submodule_component") and not is_vendored_path(occurrence["path"])
+
+	def resolved_by_submodule(occurrence):
+		submodule = occurrence.get("submodule_component")
+		return bool(submodule) and submodule != occurrence["repo"] and submodule in known_components
+
+	# TLSHes each component has in its own top-level files
+	top_level_by_component: dict = defaultdict(set)
+	for occurrence in occurrences:
+		if is_own_path(occurrence) and not path_dirname(occurrence["path"]).strip("/"):
+			top_level_by_component[occurrence["repo"]].add(occurrence["tlsh"])
+
+	def pick_origin(holders, tlshes):
+		return _pick_origin_holder(holders, tlshes, earliest_birth_by_component, top_level_by_component)
+
+	vendoring_map = build_vendoring_map(
+		[occ for occ in occurrences if not is_non_library_path(occ["path"]) and not resolved_by_submodule(occ)],
+		is_own_path,
+		pick_origin,
+	)
+	write_json_file(os.path.join(provenancePath, "vendoring_map.json"), {
+		"directories": [
+			{
+				"repo": repo,
+				"dir": directory,
+				"origin": entry["origin"],
+				"whole_files": entry["whole_files"],
+				"files": sorted(entry["files"]),
+			}
+			for (repo, directory), entry in sorted(vendoring_map.items())
+		]
+	})
+
+	# a component's own code, without the copies the vendoring map found
+	own_tlshes_to_components: dict = defaultdict(set)
+	for occurrence in occurrences:
+		if (is_own_path(occurrence) and not is_non_library_path(occurrence["path"])
+				and not origin_for_file(vendoring_map, occurrence["repo"], occurrence["path"])):
+			own_tlshes_to_components[occurrence["tlsh"]].add(occurrence["repo"])
 
 	occurrences_by_file: dict = defaultdict(list)
 	for occurrence in occurrences:
 		occurrences_by_file[(occurrence["repo"], occurrence["path"])].append(occurrence)
-
-
-	known_components = set(tlshes_by_component.keys())
 
 	function_origin = []
 	component_functions = defaultdict(lambda: defaultdict(lambda: {
@@ -1187,8 +1242,9 @@ def write_source_provenance_db():
 			file_tlshes,
 			any_occurrence,
 			own_tlshes_to_components,
-			earliest_birth_by_component,
+			pick_origin,
 			known_components,
+			vendored_dir=origin_for_file(vendoring_map, repo_name, file_path),
 		)
 		# Apply the file-level decision to every function occurrence in the file.
 		for occurrence in file_occurrences:
@@ -1282,7 +1338,7 @@ NS_VENDORED_DIR_NAMES = {
 	"third_party", "thirdparty", "3rdparty", "third-party",
 	"vendor", "vendored", "external", "externals", "external_libs",
 	"deps", "dependencies", "contrib", "extern", "submodule", "submodules",
-	"components", "subprojects",
+	"components", "subprojects", "buildtrees",
 }
 NS_EXCLUDED_DIR_NAMES = {
 	".git", ".hg", ".svn", "__pycache__", ".cache",
@@ -1461,8 +1517,52 @@ def build_cb_block_index():
 	return total
 
 
+STRING_MACRO_DIR = os.path.join(osscollectorPath, "repo_stringMacros")
+STRING_MACRO_INDEX_PATH = os.path.join(finalDBPath, "string_macros.json")
+
+
+def build_string_macro_index():
+	index = {}
+	if os.path.isdir(STRING_MACRO_DIR):
+		for filename in sorted(os.listdir(STRING_MACRO_DIR)):
+			if not filename.endswith(".json"):
+				continue
+			with open(os.path.join(STRING_MACRO_DIR, filename), "r", encoding="utf-8") as f:
+				document = json.load(f)
+			collected = set(document.get("collected", []))
+			releases = document.get("releases", {})
+			tags_by_value = defaultdict(set)
+			holds_version = set()
+			for tag, release in releases.items():
+				version = release.get("version") or ""
+				for _name, value, path in release.get("defines", []):
+					if is_vendored_path(path) or is_non_library_path(path):
+						continue
+					tags_by_value[value].add(tag)
+					if version and version in value:
+						holds_version.add(value)
+			if not holds_version:
+				continue
+			version_strings = {value: sorted(tags_by_value[value]) for value in sorted(holds_version)}
+			used = set().union(*version_strings.values())
+			index[document.get("repo_name") or filename[:-len(".json")]] = {
+				"releases": {
+					tag: {
+						"version": releases[tag].get("version", ""),
+						"license": releases[tag].get("license", ""),
+						"collected": tag in collected,
+					}
+					for tag in sorted(used)
+				},
+				"version_strings": version_strings,
+			}
+	write_json_file(STRING_MACRO_INDEX_PATH, index)
+	print(f"[+] Version string index written: {len(index)} components")
+
+
 def main():
 	write_source_provenance_db()
+	build_string_macro_index()
 	build_namespace_index()
 	build_cb_block_index()
 

@@ -14,6 +14,7 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from utils.similarity_measure import compare_functions
+from tag_version import release_version
 
 currentPath = os.getcwd()
 OUTPUT_DIR = currentPath + "/output"
@@ -24,6 +25,10 @@ BINARY_FEATURES_TEMPLATE = currentPath + "/testset/{binary}/binary_features.json
 PROVENANCE_DEP_GRAPH = currentPath + "/database/provenance/dependency_graph.json"
 REPO_META_DIR = currentPath + "/osscollector/repo_meta"
 COMPONENT_PROPERTY = "binbom:component"  # components.json property holding the owner@@repo id
+VERSION_CANDIDATES_PROPERTY = "binbom:version_candidates"  # collected versions the binary agrees with
+VERSIONS_COLLECTED_PROPERTY = "binbom:versions_collected"  # how many versions the DB has
+VERSION_EVIDENCE_PROPERTY = "binbom:version_evidence"  # string_macro, code or none
+STRING_MACRO_INDEX_PATH = currentPath + "/database/componentDB/string_macros.json"
 RARE_CONTROL_INDEX_PATH = currentPath + "/database/componentDB/rare_control_token_index.json"
 RARE_CONTROL_SHARD_DIR = currentPath + "/database/componentDB/rare_control_token_index"
 STARTUP_INDEX_PATH = currentPath + "/database/componentDB/startup_index.json"
@@ -758,6 +763,8 @@ _BINARY_FEATURE_CACHE: Dict[str, dict] = {}
 _COMPONENT_FUNCTIONS_CACHE: Optional[Dict[str, Dict[str, dict]]] = None
 _DEPENDENCY_CHILD_ALIASES_CACHE: Optional[Dict[str, Set[str]]] = None
 _COMPONENT_JSON_CACHE: Dict[Tuple[str, str], dict] = {}
+_VERSION_EVIDENCE_CACHE: Dict[str, Tuple[Dict[str, Set[str]], Dict[str, Set[str]]]] = {}
+_STRING_MACRO_CACHE: Optional[Dict[str, Tuple[Dict[str, Dict[str, Any]], Dict[str, Set[str]]]]] = None
 _OSS_INDEX_CACHE: Dict[Tuple[str, FrozenSet[str]], "OssIndex"] = {}
 
 
@@ -2901,49 +2908,174 @@ def suppress_isolated_matches(
 # Per-binary component list output
 
 
-def load_component_release_meta(oss_name: str) -> Optional[Dict[str, str]]:
-    """Read version/purl/license/type recorded by OSScollector.py for this component."""
+def load_component_releases(oss_name: str) -> List[Dict[str, str]]:
     path = os.path.join(REPO_META_DIR, f"{oss_name}.txt")
     try:
         with open(path, "r", encoding="utf-8") as f:
-            first_line = f.readline().strip()
+            lines = [line.strip() for line in f]
     except OSError:
-        return None
-    if not first_line:
-        return None
-    parts = [part.strip() for part in first_line.split(",")]
-    if len(parts) < 4:
-        return None
-    version, purl, license_id, component_type = parts[0], parts[1], parts[2], parts[3]
-    if version.lower().startswith("v."):
-        version = version[2:]
-    elif version.lower().startswith("v"):
-        version = version[1:]
-    return {"version": version, "purl": purl, "license": license_id, "type": component_type}
+        return []
+    releases = []
+    for line in lines:
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 4 or not parts[0]:
+            continue
+        tag, purl, license_id, component_type = parts[0], parts[1], parts[2], parts[3]
+        version = release_version(tag, oss_name)
+        purl = f"{purl.split('@', 1)[0]}@{version}"
+        releases.append({"tag": tag, "version": version, "purl": purl, "license": license_id, "type": component_type})
+    return releases
 
 
-def component_entry(oss_name: str) -> Optional[Dict[str, Any]]:
-    """One components.json entry for oss_name, or None without release metadata."""
-    meta = load_component_release_meta(oss_name)
-    if not meta:
+def release_source_version(tag: str) -> str:
+    # OSScollector.py hashes an untagged HEAD under sha[:8].
+    return tag[len("git+"):][:8] if tag.startswith("git+") else tag
+
+
+def load_version_evidence(oss_name: str) -> Tuple[Dict[str, Set[str]], Dict[str, Set[str]]]:
+    cached = _VERSION_EVIDENCE_CACHE.get(oss_name)
+    if cached is not None:
+        return cached
+    versions_by_id: Dict[str, Set[str]] = {}
+    versions_by_name: DefaultDict[str, Set[str]] = defaultdict(set)
+    for function_id, meta in load_component_functions().get(oss_name, {}).items():
+        versions = {
+            str(item.get("version"))
+            for item in meta.get("source_occurrences", [])
+            if item.get("repo") == oss_name and item.get("version")
+        }
+        if not versions:
+            continue
+        versions_by_id[function_id] = versions
+        if meta.get("function_name"):
+            versions_by_name[meta["function_name"]].update(versions)
+    versions_by_string: DefaultDict[str, Set[str]] = defaultdict(set)
+    for item in load_component_json("strings", oss_name).get("items", []):
+        normalized = normalize_feature_string(item.get("string", ""))
+        if not normalized:
+            continue
+        for function_id in item.get("function_ids", []):
+            versions_by_string[normalized].update(versions_by_id.get(function_id, set()))
+    result = (dict(versions_by_name), {s: v for s, v in versions_by_string.items() if v})
+    _VERSION_EVIDENCE_CACHE[oss_name] = result
+    return result
+
+
+def load_string_macros(oss_name: str) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Set[str]]]:
+    global _STRING_MACRO_CACHE
+    if _STRING_MACRO_CACHE is None:
+        _STRING_MACRO_CACHE = {}
+        for component, document in read_json(STRING_MACRO_INDEX_PATH, {}).items():
+            by_value: DefaultDict[str, Set[str]] = defaultdict(set)
+            for value, tags in document.get("version_strings", {}).items():
+                normalized = normalize_feature_string(value)
+                if normalized:
+                    by_value[normalized].update(tags)
+            _STRING_MACRO_CACHE[component] = (document.get("releases", {}), dict(by_value))
+    return _STRING_MACRO_CACHE.get(oss_name, ({}, {}))
+
+
+def versions_from_code(
+    oss_name: str,
+    matched_pairs: Dict[str, str],
+    bin_string_refs: Dict[str, Set[str]],
+) -> Set[str]:
+    releases = load_component_releases(oss_name)
+    versions_by_name, versions_by_string = load_version_evidence(oss_name)
+    candidates = {release_source_version(release["tag"]) for release in releases}
+    for bin_func, plain_name in matched_pairs.items():
+        if plain_name in versions_by_name:
+            candidates &= versions_by_name[plain_name]
+        for string in bin_string_refs.get(bin_func, set()):
+            if string in versions_by_string:
+                candidates &= versions_by_string[string]
+    return {release["tag"] for release in releases if release_source_version(release["tag"]) in candidates}
+
+
+def versions_from_string_macros(oss_name: str, bin_strings: Set[str]) -> Optional[Set[str]]:
+    found = [tags for value, tags in load_string_macros(oss_name)[1].items() if value in bin_strings]
+    if not found:
         return None
-    return {
+    return set.intersection(*found)
+
+
+def identify_versions(
+    oss_name: str,
+    matched_pairs: Dict[str, str],
+    bin_string_refs: Dict[str, Set[str]],
+    bin_strings: Set[str],
+) -> Tuple[List[Dict[str, str]], str]:
+    releases = load_component_releases(oss_name)
+    from_code = versions_from_code(oss_name, matched_pairs, bin_string_refs)
+    from_strings = versions_from_string_macros(oss_name, bin_strings)
+    if from_strings is None:
+        tags, evidence = from_code, "code"
+    else:
+        tags, evidence = (from_strings & from_code) or from_strings, "string_macro"
+    chosen = [release for release in releases if release["tag"] in tags]
+    collected_tags = {release["tag"] for release in releases}
+    tag_info, _ = load_string_macros(oss_name)
+    purl_base = releases[0]["purl"].split("@", 1)[0] if releases else f"pkg:generic/{oss_name.split('@@')[-1]}"
+    component_type = releases[0]["type"] if releases else "library"
+    for tag in sorted(tags - collected_tags):
+        info = tag_info.get(tag, {})
+        version = info.get("version") or release_version(tag, oss_name)
+        chosen.append({
+            "tag": tag,
+            "version": version,
+            "purl": f"{purl_base}@{version}",
+            "license": info.get("license", ""),
+            "type": component_type,
+        })
+    return chosen, evidence
+
+
+def component_entry(
+    oss_name: str,
+    releases: Optional[List[Dict[str, str]]] = None,
+    evidence: str = "none",
+) -> Optional[Dict[str, Any]]:
+    collected = load_component_releases(oss_name)
+    if not collected:
+        return None
+    candidates = collected if releases is None else releases
+    entry: Dict[str, Any] = {
         "name": oss_name.split("@@")[-1],
-        "version": meta["version"],
-        "type": meta["type"],
-        "purl": meta["purl"],
-        "licenses": [{"license": {"id": meta["license"]}}],
-        # full component id; binaryDB_detect.py matches binary DB components with it
-        "properties": [{"name": COMPONENT_PROPERTY, "value": oss_name}],
+        "type": (candidates or collected)[0]["type"],
     }
+    if len(candidates) == 1:
+        entry["version"] = candidates[0]["version"]
+        entry["purl"] = candidates[0]["purl"]
+    else:
+        entry["purl"] = collected[0]["purl"].split("@", 1)[0]
+    licenses = {release["license"] for release in (candidates or collected)}
+    if len(licenses) == 1 and next(iter(licenses)):
+        entry["licenses"] = [{"license": {"id": licenses.pop()}}]
+    entry["properties"] = [
+        # full component id; binaryDB_detect.py matches binary DB components with it
+        {"name": COMPONENT_PROPERTY, "value": oss_name},
+        {"name": VERSION_CANDIDATES_PROPERTY, "value": ", ".join(release["version"] for release in candidates)},
+        {"name": VERSIONS_COLLECTED_PROPERTY, "value": str(len(collected))},
+        {"name": VERSION_EVIDENCE_PROPERTY, "value": evidence},
+    ]
+    return entry
 
 
-def write_binary_components_json(binary_name: str, detected_oss: List[dict]) -> str:
+def write_binary_components_json(
+    binary_name: str,
+    detected_oss: List[dict],
+    bin_string_refs: Optional[Dict[str, Set[str]]] = None,
+    bin_strings: Optional[Set[str]] = None,
+) -> str:
     """Write output/{binary}/{binary}.components.json, the input Binary_SBOM_Generation.py expects when generating the CycloneDX SBOM for this binary."""
     components = []
     for oss_info in detected_oss:
         oss_name = oss_info["name"]
-        entry = component_entry(oss_name)
+        releases, evidence = identify_versions(
+            oss_name, oss_info.get("matched_pairs", {}), bin_string_refs or {}, bin_strings or set())
+        log(f"    [version] {oss_name}: {', '.join(r['version'] for r in releases) or 'no release agrees'}"
+            f" ({len(releases)} candidates, {len(load_component_releases(oss_name))} collected, by {evidence})")
+        entry = component_entry(oss_name, releases, evidence)
         if not entry:
             print(f"    [!] No release metadata for {oss_name}; skipping in components.json")
             continue
@@ -3307,7 +3439,7 @@ def main() -> None:
                 f"{child_suffix}"
             )
 
-        components_path = write_binary_components_json(filename, detected_oss)
+        components_path = write_binary_components_json(filename, detected_oss, bin_string_refs, bin_strings)
         log(f"\n    [*] Wrote component list: {components_path}")
 
         binary_reports[filename] = [
